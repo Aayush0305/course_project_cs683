@@ -1,0 +1,127 @@
+#include "ooo_cpu.h"
+#include <unordered_map>
+#include <queue>
+
+#define PF_DEPTH 2
+#define PRIORITY_THRESHOLD 3
+#define MAX_PRIORITY 16
+
+// ------------ Internal predictor structures ------------
+
+// Next-PC prediction table (maps IP -> most likely next fetch address)
+static std::unordered_map<uint64_t, uint64_t> next_pc_table;
+
+// Branch-based confidence (branch frequency/prio score)
+static std::unordered_map<uint64_t, int> priority_score;
+
+// Recently prefetched (cool-down)
+static std::unordered_map<uint64_t, uint64_t> last_pf_time;
+
+// Global cycle counter
+static uint64_t global_cycle = 0;
+
+// Cooldown (prefetch same line only after 100 cycles)
+static const uint64_t PF_COOLDOWN = 100;
+
+// -------------- Initialization ----------------
+
+void O3_CPU::l1i_prefetcher_initialize() 
+{
+    next_pc_table.clear();
+    priority_score.clear();
+    last_pf_time.clear();
+    global_cycle = 0;
+}
+
+// -------------- Branch Operate (PDIP core training) ----------------
+
+void O3_CPU::l1i_prefetcher_branch_operate(uint64_t ip, uint8_t branch_type, uint64_t branch_target)
+{
+    // Update next-PC prediction table
+    next_pc_table[ip] = branch_target;
+
+    // Increase priority score for this instruction (up to MAX_PRIORITY)
+    int &prio = priority_score[ip];
+    prio = std::min(prio + 1, MAX_PRIORITY);
+}
+
+// -------------- Cache Operate (trigger prefetches) ----------------
+
+void O3_CPU::l1i_prefetcher_cache_operate(uint64_t v_addr, uint8_t cache_hit, uint8_t prefetch_hit)
+{
+    global_cycle++;
+
+    uint64_t line_addr = v_addr & ~((uint64_t)BLOCK_SIZE - 1);
+
+    // -------- Sequential Prefetch (baseline) --------
+    for(int d = 1; d <= PF_DEPTH; d++)
+    {
+        uint64_t pf_addr = line_addr + d * BLOCK_SIZE;
+
+        if(global_cycle - last_pf_time[pf_addr] > PF_COOLDOWN)
+        {
+            L1I.prefetch_line(0, line_addr, pf_addr, 1 /*L1I*/, 0);
+            last_pf_time[pf_addr] = global_cycle;
+        }
+    }
+
+    // -------- PDIP Priority-based next-PC Prefetch --------
+
+    // find IP of currently executed instruction
+    uint64_t ip = v_addr;  // ChampSim L1I is indexed by virtual instruction addr
+
+    // check if this IP has a learned next-PC
+    if(next_pc_table.count(ip) == 0) 
+        return;
+
+    uint64_t predicted = next_pc_table[ip] & ~((uint64_t)BLOCK_SIZE - 1);
+
+    int prio = priority_score[ip];
+
+    // Only prefetch if high priority (PDIP behavior)
+    if(prio >= PRIORITY_THRESHOLD)
+    {
+        if(global_cycle - last_pf_time[predicted] > PF_COOLDOWN)
+        {
+            L1I.prefetch_line(ip, line_addr, predicted, 1 /*L1I*/, prio);
+            last_pf_time[predicted] = global_cycle;
+        }
+    }
+}
+
+// -------------- Per-cycle maintenance ----------------
+
+void O3_CPU::l1i_prefetcher_cycle_operate()
+{
+    global_cycle++;
+}
+
+// -------------- On cache fill ----------------
+
+void O3_CPU::l1i_prefetcher_cache_fill(uint64_t v_addr,
+                                       uint32_t set,
+                                       uint32_t way,
+                                       uint8_t prefetch,
+                                       uint64_t evicted_v_addr)
+{
+    // If prefetch was useful, increase score
+    if(prefetch)
+    {
+        uint64_t ip = v_addr;
+        priority_score[ip] = std::min(priority_score[ip] + 1, MAX_PRIORITY);
+    }
+    else
+    {
+        // Reduce score slowly for unused streams
+        uint64_t ip = v_addr;
+        priority_score[ip] = std::max(0, priority_score[ip] - 1);
+    }
+}
+
+// -------------- Final stats ----------------
+
+void O3_CPU::l1i_prefetcher_final_stats()
+{
+    std::cout << "PDIP-L1I predictor size = " << next_pc_table.size() << "\n";
+    std::cout << "PDIP priorities tracked = " << priority_score.size() << "\n";
+}
